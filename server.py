@@ -96,7 +96,8 @@ def init_db():
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 sender TEXT NOT NULL, receiver TEXT NOT NULL,
-                iv TEXT NOT NULL, ct TEXT NOT NULL, ts REAL NOT NULL);
+                iv TEXT NOT NULL, ct TEXT NOT NULL, ts REAL NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS idx_msg_pair ON messages(sender, receiver);
 
             CREATE TABLE IF NOT EXISTS groups (
@@ -109,7 +110,8 @@ def init_db():
             CREATE TABLE IF NOT EXISTS group_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 group_id INTEGER NOT NULL, sender TEXT NOT NULL,
-                iv TEXT NOT NULL, ct TEXT NOT NULL, ts REAL NOT NULL);
+                iv TEXT NOT NULL, ct TEXT NOT NULL, ts REAL NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS idx_gmsg_group ON group_messages(group_id);
 
             CREATE TABLE IF NOT EXISTS file_transfers (
@@ -130,8 +132,12 @@ def init_db():
                 PRIMARY KEY (transfer_id, idx));
             """
         )
-        # older databases from an earlier version of this app had extra columns here;
-        # they are harmless and ignored, so no migration is needed.
+        # older databases from an earlier version of this app predate the
+        # "deleted" column; add it on if it's missing, so upgrading is safe.
+        for table in ("messages", "group_messages"):
+            cols = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+            if "deleted" not in cols:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
 
 
 def user_exists(name):
@@ -313,6 +319,16 @@ def file_item(r):
             "chunk_size": r["chunk_size"], "total_chunks": r["total_chunks"], "ts": r["ts"]}
 
 
+def text_item(r):
+    out = {"msgkind": "text", "id": r["id"], "sender": r["sender"], "ts": r["ts"],
+           "deleted": bool(r["deleted"])}
+    if "receiver" in r.keys():
+        out["receiver"] = r["receiver"]
+    if not out["deleted"]:
+        out["iv"], out["ct"] = r["iv"], r["ct"]
+    return out
+
+
 @app.get("/api/history/<peer>")
 def history(peer):
     me = current_user()
@@ -322,7 +338,7 @@ def history(peer):
         return error("Invalid user")
     with db() as c:
         msgs = c.execute(
-            """SELECT sender, receiver, iv, ct, ts FROM messages
+            """SELECT id, sender, receiver, iv, ct, ts, deleted FROM messages
                WHERE (sender=? AND receiver=?) OR (sender=? AND receiver=?)
                ORDER BY id DESC LIMIT 500""",
             (me, peer, peer, me),
@@ -333,9 +349,26 @@ def history(peer):
                ORDER BY ts DESC LIMIT 200""",
             (me, peer, peer, me),
         ).fetchall()
-    items = [{"msgkind": "text", **dict(r)} for r in msgs] + [file_item(r) for r in files]
+    items = [text_item(r) for r in msgs] + [file_item(r) for r in files]
     items.sort(key=lambda x: x["ts"])
     return jsonify(items=items)
+
+
+@app.post("/api/messages/<int:msg_id>/delete")
+def delete_message(msg_id):
+    me = current_user()
+    if not me:
+        return error("Not logged in", 401)
+    with db() as c:
+        row = c.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
+        if not row or row["sender"] != me:
+            return error("Message not found", 404)
+        c.execute("UPDATE messages SET deleted=1, iv='', ct='' WHERE id=?", (msg_id,))
+    out = {"type": "deleted", "scope": "dm", "id": msg_id}
+    push(row["receiver"], out)
+    if row["receiver"] != me:
+        push(me, out)
+    return jsonify(ok=True)
 
 
 # ---------------------------------------------------------------- groups
@@ -448,7 +481,7 @@ def group_history(gid):
         return error("Not a member of this group", 403)
     with db() as c:
         msgs = c.execute(
-            """SELECT sender, iv, ct, ts FROM group_messages
+            """SELECT id, sender, iv, ct, ts, deleted FROM group_messages
                WHERE group_id=? ORDER BY id DESC LIMIT 500""",
             (gid,),
         ).fetchall()
@@ -457,9 +490,28 @@ def group_history(gid):
                ORDER BY ts DESC LIMIT 200""",
             (str(gid),),
         ).fetchall()
-    items = [{"msgkind": "text", **dict(r)} for r in msgs] + [file_item(r) for r in files]
+    items = [text_item(r) for r in msgs] + [file_item(r) for r in files]
     items.sort(key=lambda x: x["ts"])
     return jsonify(items=items)
+
+
+@app.post("/api/group-messages/<int:msg_id>/delete")
+def delete_group_message(msg_id):
+    me = current_user()
+    if not me:
+        return error("Not logged in", 401)
+    with db() as c:
+        row = c.execute("SELECT * FROM group_messages WHERE id=?", (msg_id,)).fetchone()
+        if not row:
+            return error("Message not found", 404)
+        gid = row["group_id"]
+        if row["sender"] != me and not is_group_admin(gid, me):
+            return error("Only the sender or the group admin can delete this", 403)
+        c.execute("UPDATE group_messages SET deleted=1, iv='', ct='' WHERE id=?", (msg_id,))
+    out = {"type": "deleted", "scope": "group", "id": msg_id, "group_id": gid}
+    for member in group_member_names(gid):
+        push(member, out)
+    return jsonify(ok=True)
 
 
 # ---------------------------------------------------------------- file transfers
@@ -630,11 +682,11 @@ def handle_message(user, raw):
             return
         ts = time.time()
         with db() as c:
-            c.execute(
+            new_id = c.execute(
                 "INSERT INTO messages(sender, receiver, iv, ct, ts) VALUES (?,?,?,?,?)",
                 (user, to, iv, ct, ts),
-            )
-        out = {"type": "msg", "sender": user, "receiver": to, "iv": iv, "ct": ct, "ts": ts}
+            ).lastrowid
+        out = {"type": "msg", "id": new_id, "sender": user, "receiver": to, "iv": iv, "ct": ct, "ts": ts}
         push(to, out)
         if to != user:
             push(user, out)
@@ -653,11 +705,11 @@ def handle_message(user, raw):
             return
         ts = time.time()
         with db() as c:
-            c.execute(
+            new_id = c.execute(
                 "INSERT INTO group_messages(group_id, sender, iv, ct, ts) VALUES (?,?,?,?,?)",
                 (gid, user, iv, ct, ts),
-            )
-        out = {"type": "gmsg", "group_id": gid, "sender": user, "iv": iv, "ct": ct, "ts": ts}
+            ).lastrowid
+        out = {"type": "gmsg", "id": new_id, "group_id": gid, "sender": user, "iv": iv, "ct": ct, "ts": ts}
         for member in group_member_names(gid):
             push(member, out)
         return
