@@ -16,6 +16,7 @@ import math
 import os
 import queue
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -153,6 +154,7 @@ class App:
         self.users, self.online, self.rows, self.unread, self.keys = {}, set(), [], {}, {}
         self.groups, self.group_keys, self.group_raw_keys = {}, {}, {}  # gid -> info, gid -> AESGCM, gid -> raw bytes
         self.files = {}  # transfer_id -> info dict, for files sent/received
+        self.msg_info = {}  # msg_id -> {"text", "mine", "row"}, for delete/forward
         self.recording = None
         self.accent, self.bubble = GREEN, "#d9fdd3"
         self.base_sub, self.last_typing = "", 0
@@ -424,24 +426,32 @@ class App:
             self.render_file_line(row, item["transfer_id"])
 
     # ---- plain text messages ----
-    def render_text(self, text, mine, ts):
+    def render_text(self, text, mine, ts, msg_id=None, row=None):
         side = "me" if mine else "them"
+        tag = f"msg_{msg_id}" if msg_id is not None else None
+        tags = (side, tag) if tag else (side,)
         self.text.config(state="normal")
-        self.text.insert("end", f" {text} ", side)
-        self.text.insert("end", "\n")
-        self.text.insert("end", time.strftime("%H:%M", time.localtime(ts)), "time_" + side)
-        self.text.insert("end", "\n")
+        self.text.insert("end", f" {text} ", tags)
+        self.text.insert("end", "\n", tags)
+        self.text.insert("end", time.strftime("%H:%M", time.localtime(ts)), ("time_" + side,) + ((tag,) if tag else ()))
+        self.text.insert("end", "\n", tags)
         self.text.config(state="disabled")
         self.text.see("end")
+        if tag:
+            self.msg_info[msg_id] = {"text": text, "mine": mine, "row": row}
+            self.text.tag_bind(tag, "<Button-3>", lambda e, mid=msg_id: self.show_msg_menu(e, mid))
 
     def show_text(self, row, m):
+        if m.get("deleted"):
+            self.render_text("\U0001F6AB This message was deleted", m["sender"] == self.me, m["ts"])
+            return
         what, who = row
         key = self.key_for(who) if what == "dm" else self.group_key(who)
         try:
             text = cc.decrypt(key, m["iv"], m["ct"])
         except Exception:
             text = "(!) Could not decrypt this message"
-        self.render_text(text, m["sender"] == self.me, m["ts"])
+        self.render_text(text, m["sender"] == self.me, m["ts"], m.get("id"), row)
 
     def show_dm(self, m):
         self.show_text(("dm", m["receiver"] if m["sender"] == self.me else m["sender"]), m)
@@ -449,11 +459,8 @@ class App:
     def show_group(self, gid, m):
         self.show_text(("group", gid), m)
 
-    def send(self):
-        text = self.entry.get().strip()
-        if not text or not self.peer or not self.ws:
-            return
-        what, who = self.peer
+    def send_text_to(self, row, text):
+        what, who = row
         try:
             if what == "dm":
                 iv, ct = cc.encrypt(self.key_for(who), text)
@@ -461,9 +468,70 @@ class App:
             else:
                 iv, ct = cc.encrypt(self.group_key(who), text)
                 self.ws.send(json.dumps({"type": "gmsg", "group_id": who, "iv": iv, "ct": ct}))
-            self.entry.delete(0, "end")
-        except Exception:
-            self.sub.config(text="Not connected. Trying to reconnect...")
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Could not send: {e}")
+
+    def send(self):
+        text = self.entry.get().strip()
+        if not text or not self.peer or not self.ws:
+            return
+        self.send_text_to(self.peer, text)
+        self.entry.delete(0, "end")
+
+    # ---- delete and forward, via right-click on a message ----
+    def show_msg_menu(self, event, msg_id):
+        info = self.msg_info.get(msg_id)
+        if not info:
+            return
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="Forward", command=lambda: self.open_forward_dialog(info["text"]))
+        if info["mine"]:
+            menu.add_command(label="Delete", command=lambda: self.delete_message(msg_id, info["row"]))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def delete_message(self, msg_id, row):
+        what, who = row
+        path = f"/api/messages/{msg_id}/delete" if what == "dm" else f"/api/group-messages/{msg_id}/delete"
+        try:
+            self.api("POST", path)
+        except Exception as e:
+            return messagebox.showerror(APP_NAME, str(e))
+        self.replace_message_text(msg_id, "\U0001F6AB This message was deleted")
+
+    def replace_message_text(self, msg_id, new_text):
+        tag = f"msg_{msg_id}"
+        ranges = self.text.tag_ranges(tag)
+        if not ranges:
+            return  # that chat isn't open right now; it will show correctly next time it's opened
+        start, end = ranges[0], ranges[-1]
+        self.text.config(state="normal")
+        self.text.delete(start, end)
+        self.text.insert(start, f" {new_text} \n", tag)
+        self.text.config(state="disabled")
+
+    def open_forward_dialog(self, text):
+        if not self.users and not self.groups:
+            return messagebox.showinfo(APP_NAME, "No one to forward to yet.")
+        win = tk.Toplevel(self.root)
+        win.title("Forward message")
+        win.geometry("280x360")
+        tk.Label(win, text="Forward to:").pack(pady=(10, 4))
+        box = tk.Listbox(win)
+        box.pack(fill="both", expand=True, padx=10)
+        targets = [("dm", n) for n in sorted(x for x in self.users if x != self.me)]
+        targets += [("group", gid) for gid in self.groups]
+        for kind, who in targets:
+            box.insert("end", who if kind == "dm" else "\U0001F465 " + self.groups[who]["name"])
+
+        def do_forward():
+            sel = box.curselection()
+            if not sel:
+                return
+            self.send_text_to(targets[sel[0]], text)
+            win.destroy()
+
+        tk.Button(win, text="Forward", command=do_forward, bg=self.accent, fg="white",
+                  relief="flat").pack(pady=10)
 
     # ---- files, sent and received in small encrypted pieces ----
     def render_file_line(self, row, transfer_id):
@@ -839,6 +907,8 @@ class App:
             elif t == "gtyping" and self.peer == ("group", m.get("group_id")):
                 self.sub.config(text=m.get("from", "") + " is typing...   " + self.base_sub)
                 self.root.after(1500, lambda: self.sub.config(text=self.base_sub))
+            elif t == "deleted":
+                self.replace_message_text(m["id"], "\U0001F6AB This message was deleted")
         elif kind == "file_meta":
             _, transfer_id, meta = ev
             row = ("dm", meta["sender"]) if meta["kind"] == "dm" else ("group", int(meta["target"]))
@@ -881,8 +951,18 @@ class App:
             messagebox.showerror(APP_NAME, f"Could not download the file: {err}")
 
 
+def resource_path(name):
+    """Finds a file next to this script, or inside the bundled .exe if PyInstaller made one."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
 def main():
     root = tk.Tk()
+    try:
+        root.iconbitmap(resource_path("icon.ico"))  # the clock icon; only works on Windows
+    except Exception:
+        pass  # no icon file next to the script, or not on Windows - the app still works fine
     app = App(root)
     app.pump()
     root.mainloop()
