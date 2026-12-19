@@ -92,12 +92,14 @@ def init_db():
                 auth_hash TEXT NOT NULL,
                 public_key TEXT NOT NULL,
                 wrapped_key TEXT NOT NULL,
-                created REAL NOT NULL);
+                created REAL NOT NULL,
+                last_seen REAL);
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 sender TEXT NOT NULL, receiver TEXT NOT NULL,
                 iv TEXT NOT NULL, ct TEXT NOT NULL, ts REAL NOT NULL,
-                deleted INTEGER NOT NULL DEFAULT 0);
+                deleted INTEGER NOT NULL DEFAULT 0,
+                read_ts REAL);
             CREATE INDEX IF NOT EXISTS idx_msg_pair ON messages(sender, receiver);
 
             CREATE TABLE IF NOT EXISTS groups (
@@ -132,12 +134,18 @@ def init_db():
                 PRIMARY KEY (transfer_id, idx));
             """
         )
-        # older databases from an earlier version of this app predate the
-        # "deleted" column; add it on if it's missing, so upgrading is safe.
+        # older databases from an earlier version of this app predate some
+        # columns; add them on if missing, so upgrading an existing database is safe.
         for table in ("messages", "group_messages"):
             cols = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
             if "deleted" not in cols:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+        msg_cols = {r["name"] for r in c.execute("PRAGMA table_info(messages)")}
+        if "read_ts" not in msg_cols:
+            c.execute("ALTER TABLE messages ADD COLUMN read_ts REAL")
+        user_cols = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
+        if "last_seen" not in user_cols:
+            c.execute("ALTER TABLE users ADD COLUMN last_seen REAL")
 
 
 def user_exists(name):
@@ -307,7 +315,7 @@ def users():
     if not current_user():
         return error("Not logged in", 401)
     with db() as c:
-        rows = c.execute("SELECT username, public_key FROM users ORDER BY username").fetchall()
+        rows = c.execute("SELECT username, public_key, last_seen FROM users ORDER BY username").fetchall()
     with clients_lock:
         online = list(clients.keys())
     return jsonify(users=[dict(r) for r in rows], online=online)
@@ -324,6 +332,8 @@ def text_item(r):
            "deleted": bool(r["deleted"])}
     if "receiver" in r.keys():
         out["receiver"] = r["receiver"]
+    if "read_ts" in r.keys():
+        out["read_ts"] = r["read_ts"]
     if not out["deleted"]:
         out["iv"], out["ct"] = r["iv"], r["ct"]
     return out
@@ -338,7 +348,7 @@ def history(peer):
         return error("Invalid user")
     with db() as c:
         msgs = c.execute(
-            """SELECT id, sender, receiver, iv, ct, ts, deleted FROM messages
+            """SELECT id, sender, receiver, iv, ct, ts, deleted, read_ts FROM messages
                WHERE (sender=? AND receiver=?) OR (sender=? AND receiver=?)
                ORDER BY id DESC LIMIT 500""",
             (me, peer, peer, me),
@@ -669,6 +679,19 @@ def handle_message(user, raw):
                     push(name, {"type": "gtyping", "group_id": gid, "from": user})
         return
 
+    if t == "read":
+        msg_id = m.get("id")
+        if not isinstance(msg_id, int):
+            return
+        with db() as c:
+            row = c.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
+            if not row or row["receiver"] != user or row["read_ts"]:
+                return  # only the recipient can mark it read, and only once
+            now = time.time()
+            c.execute("UPDATE messages SET read_ts=? WHERE id=?", (now, msg_id))
+        push(row["sender"], {"type": "read", "id": msg_id, "ts": now})
+        return
+
     if t == "msg":
         to = m.get("to")
         if not (isinstance(to, str) and USERNAME_RE.match(to) and user_exists(to)):
@@ -739,8 +762,12 @@ def ws_route(ws):
     finally:
         with clients_lock:
             clients.get(user, set()).discard(ws)
-            if not clients.get(user):
+            now_offline = not clients.get(user)
+            if now_offline:
                 clients.pop(user, None)
+        if now_offline:
+            with db() as c:
+                c.execute("UPDATE users SET last_seen=? WHERE username=?", (time.time(), user))
         push_presence()
 
 
