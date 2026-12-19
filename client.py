@@ -11,6 +11,7 @@ If these aren't installed, the microphone button is simply hidden and
 everything else still works.
 """
 import base64
+import hashlib
 import json
 import math
 import os
@@ -55,6 +56,18 @@ THEMES = {
     "indigo": "#3f51b5", "maroon": "#7b241c", "black": "#333333", "gray": "#607d8b",
     "grey": "#607d8b", "brown": "#6d4c41", "cyan": "#00acc1", "navy": "#1a237e",
     "lime": "#7cb342",
+}
+
+
+LIGHT_PALETTE = {
+    "side_bg": "white", "header_bg": "#f0f2f5", "chat_bg": "#efeae2",
+    "bubble_them": "#ffffff", "text_fg": "#111111",
+    "entry_bg": "white", "entry_fg": "black",
+}
+DARK_PALETTE = {
+    "side_bg": "#202c33", "header_bg": "#202c33", "chat_bg": "#0b141a",
+    "bubble_them": "#202c33", "text_fg": "#e9edef",
+    "entry_bg": "#2a3942", "entry_fg": "#e9edef",
 }
 
 
@@ -103,6 +116,36 @@ def save_theme_pref(username, accent):
         pass  # saving the color preference failing is not worth interrupting login over
 
 
+APP_LOCK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_lock.json")
+
+
+def load_app_lock():
+    try:
+        with open(APP_LOCK_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def save_app_lock(pin):
+    salt = os.urandom(16).hex()
+    h = hashlib.sha256((salt + pin).encode()).hexdigest()
+    with open(APP_LOCK_FILE, "w") as f:
+        json.dump({"salt": salt, "hash": h}, f)
+
+
+def check_app_lock(pin):
+    data = load_app_lock()
+    return bool(data) and hashlib.sha256((data["salt"] + pin).encode()).hexdigest() == data["hash"]
+
+
+def clear_app_lock():
+    try:
+        os.remove(APP_LOCK_FILE)
+    except OSError:
+        pass
+
+
 class ClockLogo(tk.Canvas):
     """The app logo: a clock that shows the real time, in the chosen chat color."""
 
@@ -146,7 +189,34 @@ class App:
         root.minsize(720, 460)
         self.q = queue.Queue()  # messages from background threads to the screen
         self.reset_state()
-        self.build_login()
+        if load_app_lock():
+            self.build_pin_screen()
+        else:
+            self.build_login()
+
+    def build_pin_screen(self):
+        self.root.configure(bg="#d1d7db")
+        card = tk.Frame(self.root, bg="white", padx=36, pady=28)
+        card.place(relx=0.5, rely=0.5, anchor="center")
+        ClockLogo(card, 70).pack()
+        tk.Label(card, text="Enter app PIN", font=(FONT, 16, "bold"), bg="white").pack(pady=(12, 10))
+        pin_entry = tk.Entry(card, width=18, show="*", font=(FONT, 14), justify="center")
+        pin_entry.pack(pady=4, ipady=5)
+        err = tk.Label(card, text="", fg="#c0392b", bg="white")
+        err.pack(pady=(4, 0))
+
+        def unlock():
+            if check_app_lock(pin_entry.get()):
+                card.destroy()
+                self.build_login()
+            else:
+                err.config(text="Wrong PIN")
+                pin_entry.delete(0, "end")
+
+        tk.Button(card, text="Unlock", command=unlock, bg=GREEN, fg="white", relief="flat",
+                  padx=20, pady=6).pack(pady=(14, 0))
+        pin_entry.bind("<Return>", lambda e: unlock())
+        pin_entry.focus()
 
     def reset_state(self):
         self.mode = "login"
@@ -157,6 +227,9 @@ class App:
         self.msg_info = {}  # msg_id -> {"text", "mine", "row"}, for delete/forward
         self.recording = None
         self.accent, self.bubble = GREEN, "#d9fdd3"
+        self.chat_cache = {}  # row -> ordered list of rendered item dicts, for search
+        self.last_seen = {}  # username -> unix timestamp or None
+        self.dark_mode = False
         self.base_sub, self.last_typing = "", 0
 
     # ------------------------------------------------------------ server calls
@@ -202,7 +275,45 @@ class App:
         self.switch_btn.pack(pady=(6, 0))
         self.switch_btn.bind("<Button-1>", lambda e: self.toggle_mode())
         self.p.bind("<Return>", lambda e: self.submit())
+        pin_label = "\U0001F512 Remove app PIN" if load_app_lock() else "\U0001F512 Set an app PIN"
+        pin_link = tk.Label(card, text=pin_label, fg="#8696a0", bg="white", font=(FONT, 8), cursor="hand2")
+        pin_link.pack(pady=(10, 0))
+        pin_link.bind("<Button-1>", lambda e: self.open_pin_settings())
         self.u.focus()
+
+    def open_pin_settings(self):
+        win = tk.Toplevel(self.root)
+        win.title("App PIN")
+        win.geometry("260x220")
+        if load_app_lock():
+            tk.Label(win, text="An app PIN is set.").pack(pady=(16, 6))
+
+            def remove():
+                clear_app_lock()
+                win.destroy()
+                self.login_frame.destroy()
+                self.build_login()
+
+            tk.Button(win, text="Remove PIN", command=remove, fg="#c0392b", relief="flat").pack(pady=10)
+        else:
+            tk.Label(win, text="Choose a PIN (4+ digits).\nYou'll need it every time you open this app.",
+                     wraplength=230, justify="center").pack(pady=(14, 6))
+            p1 = tk.Entry(win, show="*", justify="center"); p1.pack(pady=4)
+            p2 = tk.Entry(win, show="*", justify="center"); p2.pack(pady=4)
+            err = tk.Label(win, text="", fg="#c0392b"); err.pack()
+
+            def save():
+                a, b = p1.get(), p2.get()
+                if len(a) < 4 or not a.isdigit():
+                    return err.config(text="PIN must be 4+ digits")
+                if a != b:
+                    return err.config(text="PINs don't match")
+                save_app_lock(a)
+                win.destroy()
+                self.login_frame.destroy()
+                self.build_login()
+
+            tk.Button(win, text="Set PIN", command=save, bg=GREEN, fg="white", relief="flat").pack(pady=10)
 
     def say(self, text, color="#c0392b"):
         self.msg.config(text=text, fg=color)
@@ -261,55 +372,69 @@ class App:
     def build_chat(self):
         self.login_frame.destroy()
         self.root.configure(bg="white")
-        side = tk.Frame(self.root, width=270, bg="white")
-        side.pack(side="left", fill="y")
-        side.pack_propagate(False)
-        top = tk.Frame(side, bg="#f0f2f5")
-        top.pack(fill="x")
-        ClockLogo(top, 38, bg="#f0f2f5", accent=self.accent).pack(side="left", padx=8, pady=8)
-        tk.Label(top, text=f"{APP_NAME}\n@{self.me}", justify="left", bg="#f0f2f5",
-                 font=(FONT, 10, "bold")).pack(side="left")
-        tk.Button(top, text="Log out", command=self.logout, relief="flat", bg="#f0f2f5").pack(side="right", padx=8)
+        self.side_frame = tk.Frame(self.root, width=270, bg="white")
+        self.side_frame.pack(side="left", fill="y")
+        self.side_frame.pack_propagate(False)
+        self.top_bar = tk.Frame(self.side_frame, bg="#f0f2f5")
+        self.top_bar.pack(fill="x")
+        ClockLogo(self.top_bar, 38, bg="#f0f2f5", accent=self.accent).pack(side="left", padx=8, pady=8)
+        self.me_label = tk.Label(self.top_bar, text=f"{APP_NAME}\n@{self.me}", justify="left", bg="#f0f2f5",
+                                 font=(FONT, 10, "bold"))
+        self.me_label.pack(side="left")
+        tk.Button(self.top_bar, text="Log out", command=self.logout, relief="flat",
+                  bg="#f0f2f5").pack(side="right", padx=4)
+        self.dark_btn = tk.Button(self.top_bar, text="\U0001F319", command=self.toggle_dark_mode,
+                                  relief="flat", bg="#f0f2f5")
+        self.dark_btn.pack(side="right", padx=4)
 
-        toolbar = tk.Frame(side, bg="white")
-        toolbar.pack(fill="x")
-        tk.Button(toolbar, text="+ New Group", command=self.open_new_group, relief="flat",
+        self.toolbar = tk.Frame(self.side_frame, bg="white")
+        self.toolbar.pack(fill="x")
+        tk.Button(self.toolbar, text="+ New Group", command=self.open_new_group, relief="flat",
                   bg="white", fg=self.accent).pack(side="left", padx=6, pady=4)
 
-        self.listbox = tk.Listbox(side, font=(FONT, 12), activestyle="none", borderwidth=0,
+        self.listbox = tk.Listbox(self.side_frame, font=(FONT, 12), activestyle="none", borderwidth=0,
                                   highlightthickness=0, selectbackground="#e9edef", selectforeground="black")
         self.listbox.pack(fill="both", expand=True)
         self.listbox.bind("<<ListboxSelect>>", self.on_pick)
 
-        main = tk.Frame(self.root, bg="#efeae2")
-        main.pack(side="left", fill="both", expand=True)
-        head = tk.Frame(main, bg="#f0f2f5")
-        head.pack(fill="x")
-        head_top = tk.Frame(head, bg="#f0f2f5")
+        self.main_frame = tk.Frame(self.root, bg="#efeae2")
+        self.main_frame.pack(side="left", fill="both", expand=True)
+        self.head_frame = tk.Frame(self.main_frame, bg="#f0f2f5")
+        self.head_frame.pack(fill="x")
+        head_top = tk.Frame(self.head_frame, bg="#f0f2f5")
         head_top.pack(fill="x", padx=12, pady=(8, 0))
         self.peer_label = tk.Label(head_top, text="Select a chat", font=(FONT, 12, "bold"), bg="#f0f2f5", anchor="w")
         self.peer_label.pack(side="left", fill="x", expand=True)
         self.manage_btn = tk.Button(head_top, text="\u2699 Manage", command=self.open_group_manage,
                                     relief="flat", bg="#f0f2f5", fg=self.accent)
-        self.sub = tk.Label(head, text="", font=(FONT, 9), fg="#667781", bg="#f0f2f5", anchor="w")
+        self.search_btn = tk.Button(head_top, text="\U0001F50D", command=self.toggle_search,
+                                    relief="flat", bg="#f0f2f5")
+        self.search_btn.pack(side="right", padx=2)
+        self.sub = tk.Label(self.head_frame, text="", font=(FONT, 9), fg="#667781", bg="#f0f2f5", anchor="w")
         self.sub.pack(fill="x", padx=12, pady=(0, 8))
+        self.search_bar = tk.Frame(self.head_frame, bg="#f0f2f5")
+        self.search_entry = tk.Entry(self.search_bar, font=(FONT, 10))
+        self.search_entry.pack(side="left", fill="x", expand=True, padx=(12, 6), pady=(0, 8))
+        self.search_entry.bind("<KeyRelease>", lambda e: self.run_search())
+        tk.Button(self.search_bar, text="\u2715", command=self.toggle_search, relief="flat",
+                  bg="#f0f2f5").pack(side="right", padx=(0, 12), pady=(0, 8))
 
-        bar = tk.Frame(main, bg="#f0f2f5")
-        bar.pack(side="bottom", fill="x")
-        tk.Button(bar, text="\U0001F4CE", command=self.attach_file, relief="flat",
+        self.bar_frame = tk.Frame(self.main_frame, bg="#f0f2f5")
+        self.bar_frame.pack(side="bottom", fill="x")
+        tk.Button(self.bar_frame, text="\U0001F4CE", command=self.attach_file, relief="flat",
                   bg="#f0f2f5", font=(FONT, 12)).pack(side="left", padx=(10, 0), pady=10)
         if VOICE_AVAILABLE:
-            self.mic_btn = tk.Button(bar, text="\U0001F3A4", command=self.toggle_recording, relief="flat",
+            self.mic_btn = tk.Button(self.bar_frame, text="\U0001F3A4", command=self.toggle_recording, relief="flat",
                                      bg="#f0f2f5", font=(FONT, 12))
             self.mic_btn.pack(side="left", pady=10)
-        self.entry = tk.Entry(bar, font=(FONT, 12))
+        self.entry = tk.Entry(self.bar_frame, font=(FONT, 12))
         self.entry.pack(side="left", fill="x", expand=True, padx=10, pady=10, ipady=6)
-        tk.Button(bar, text="Send", command=self.send, bg=self.accent, fg="white", relief="flat",
+        tk.Button(self.bar_frame, text="Send", command=self.send, bg=self.accent, fg="white", relief="flat",
                   padx=16, pady=4).pack(side="right", padx=10)
         self.entry.bind("<Return>", lambda e: self.send())
         self.entry.bind("<Key>", self.on_key)
 
-        self.text = tk.Text(main, state="disabled", wrap="word", bg="#efeae2", borderwidth=0,
+        self.text = tk.Text(self.main_frame, state="disabled", wrap="word", bg="#efeae2", borderwidth=0,
                             highlightthickness=0, font=(FONT, 11), padx=10, pady=8)
         self.text.pack(fill="both", expand=True)
         self.text.tag_configure("me", justify="right", background=self.bubble, rmargin=12, spacing1=8)
@@ -317,12 +442,69 @@ class App:
         self.text.tag_configure("time_me", justify="right", foreground="#667781", font=(FONT, 8), rmargin=12)
         self.text.tag_configure("time_them", justify="left", foreground="#667781", font=(FONT, 8), lmargin1=12)
 
+    def toggle_search(self):
+        if self.search_bar.winfo_ismapped():
+            self.search_bar.pack_forget()
+            self.search_entry.delete(0, "end")
+            self.run_search()
+        else:
+            self.search_bar.pack(fill="x")
+            self.search_entry.focus()
+
+    def run_search(self):
+        if not self.peer:
+            return
+        self.render_chat_items(self.peer, self.chat_cache.get(self.peer, []), self.search_entry.get())
+
+    def toggle_dark_mode(self):
+        self.dark_mode = not self.dark_mode
+        p = DARK_PALETTE if self.dark_mode else LIGHT_PALETTE
+        self.dark_btn.config(text="\u2600" if self.dark_mode else "\U0001F319")
+        self.root.configure(bg=p["side_bg"])
+        for w in (self.side_frame, self.top_bar, self.toolbar):
+            w.configure(bg=p["side_bg"] if w is not self.top_bar else p["header_bg"])
+        self.me_label.configure(bg=p["header_bg"], fg=p["text_fg"])
+        self.dark_btn.configure(bg=p["header_bg"], fg=p["text_fg"])
+        self.listbox.configure(bg=p["side_bg"], fg=p["text_fg"])
+        self.main_frame.configure(bg=p["chat_bg"])
+        self.head_frame.configure(bg=p["header_bg"])
+        for w in self.head_frame.winfo_children():
+            w.configure(bg=p["header_bg"])
+            for w2 in w.winfo_children():
+                try:
+                    w2.configure(bg=p["header_bg"])
+                except Exception:
+                    pass
+        self.peer_label.configure(fg=p["text_fg"])
+        self.bar_frame.configure(bg=p["header_bg"])
+        for w in self.bar_frame.winfo_children():
+            if w is not self.entry:
+                w.configure(bg=p["header_bg"])
+        self.entry.configure(bg=p["entry_bg"], fg=p["entry_fg"], insertbackground=p["entry_fg"])
+        self.search_entry.configure(bg=p["entry_bg"], fg=p["entry_fg"], insertbackground=p["entry_fg"])
+        self.text.configure(bg=p["chat_bg"])
+        self.text.tag_configure("them", background=p["bubble_them"])
+        self.refresh_list()
+        if self.peer:
+            self.render_chat_items(self.peer, self.chat_cache.get(self.peer, []))
+
     def load_users_sync(self):
         r = self.api("GET", "/api/users")
         for u in r["users"]:
             self.users[u["username"]] = json.loads(u["public_key"])
+            self.last_seen[u["username"]] = u.get("last_seen")
         self.online = set(r["online"])
         self.load_groups_sync()  # also refreshes the list
+
+    def last_seen_text(self, username):
+        ts = self.last_seen.get(username)
+        if not ts:
+            return "offline"
+        dt = time.localtime(ts)
+        today = time.localtime()
+        if dt.tm_yday == today.tm_yday and dt.tm_year == today.tm_year:
+            return "last seen today at " + time.strftime("%H:%M", dt)
+        return "last seen " + time.strftime("%d %b, %H:%M", dt)
 
     def load_groups_sync(self):
         r = self.api("GET", "/api/groups")
@@ -384,11 +566,15 @@ class App:
     def open_dm(self, name):
         self.peer = ("dm", name)
         self.unread[self.peer] = 0
+        self.chat_cache[self.peer] = []
         self.peer_label.config(text=name)
         self.manage_btn.pack_forget()
+        self.search_bar.pack_forget()
+        self.search_entry.delete(0, "end")
         self.clear_chat_view()
         try:
-            self.base_sub = "End-to-end encrypted  |  Safety code: " + cc.safety_code(self.my_pub, self.users[name])
+            status = "online" if name in self.online else self.last_seen_text(name)
+            self.base_sub = f"End-to-end encrypted  |  {status}  |  Safety code: " + cc.safety_code(self.my_pub, self.users[name])
             self.sub.config(text=self.base_sub)
             for item in self.api("GET", "/api/history/" + name)["items"]:
                 self.show_history_item(self.peer, item)
@@ -400,12 +586,15 @@ class App:
     def open_group(self, gid):
         self.peer = ("group", gid)
         self.unread[self.peer] = 0
+        self.chat_cache[self.peer] = []
         g = self.groups[gid]
         self.peer_label.config(text="\U0001F465 " + g["name"])
         if g["creator"] == self.me:
             self.manage_btn.pack(side="right")
         else:
             self.manage_btn.pack_forget()
+        self.search_bar.pack_forget()
+        self.search_entry.delete(0, "end")
         self.clear_chat_view()
         try:
             self.group_key(gid)  # unlock now so any error shows up right away
@@ -423,15 +612,35 @@ class App:
             self.show_text(row, item)
         else:
             self.files[item["transfer_id"]] = {**item, "row": row, "downloaded_path": None, "downloading": False}
+            name = "Voice message" if item.get("category") == "voice" else item["name"]
+            self.cache_item(row, {"kind": "file", "text": name, "mine": item["sender"] == self.me,
+                                  "ts": item["ts"], "transfer_id": item["transfer_id"]})
             self.render_file_line(row, item["transfer_id"])
 
+    def cache_item(self, row, item):
+        self.chat_cache.setdefault(row, []).append(item)
+
+    def render_chat_items(self, row, items, filter_query=""):
+        self.clear_chat_view()
+        q = (filter_query or "").strip().lower()
+        for it in items:
+            if q and q not in it["text"].lower():
+                continue
+            if it["kind"] == "text":
+                self.render_text(it["text"], it["mine"], it["ts"], it.get("id"), row, it.get("read"))
+            else:
+                self.render_file_line(row, it["transfer_id"])
+
     # ---- plain text messages ----
-    def render_text(self, text, mine, ts, msg_id=None, row=None):
+    def render_text(self, text, mine, ts, msg_id=None, row=None, read=None):
         side = "me" if mine else "them"
         tag = f"msg_{msg_id}" if msg_id is not None else None
         tags = (side, tag) if tag else (side,)
+        display = text
+        if mine and read is not None:
+            display = text + ("  \u2713\u2713" if read else "  \u2713")
         self.text.config(state="normal")
-        self.text.insert("end", f" {text} ", tags)
+        self.text.insert("end", f" {display} ", tags)
         self.text.insert("end", "\n", tags)
         self.text.insert("end", time.strftime("%H:%M", time.localtime(ts)), ("time_" + side,) + ((tag,) if tag else ()))
         self.text.insert("end", "\n", tags)
@@ -441,9 +650,38 @@ class App:
             self.msg_info[msg_id] = {"text": text, "mine": mine, "row": row}
             self.text.tag_bind(tag, "<Button-3>", lambda e, mid=msg_id: self.show_msg_menu(e, mid))
 
+    def update_message_ticks(self, msg_id, text, side):
+        tag = f"msg_{msg_id}"
+        ranges = self.text.tag_ranges(tag)
+        if not ranges:
+            return  # that chat isn't open right now; it will show correctly next time it's opened
+        start = ranges[0]
+        try:
+            original = f" {text}  \u2713 "
+            cut = self.text.index(f"{start} + {len(original) + 1} chars")
+            self.text.config(state="normal")
+            self.text.delete(start, cut)
+            self.text.insert(start, f" {text}  \u2713\u2713 \n", (side, tag))
+            self.text.config(state="disabled")
+        except Exception:
+            pass  # cosmetic only; the correct tick still shows next time this chat is reopened
+
+    def mark_read_in_cache(self, msg_id):
+        for row, items in self.chat_cache.items():
+            for it in items:
+                if it.get("kind") == "text" and it.get("id") == msg_id:
+                    it["read"] = True
+                    if row == self.peer:
+                        self.update_message_ticks(msg_id, it["text"], "me")
+                    return
+
     def show_text(self, row, m):
+        mine = m["sender"] == self.me
+        read = bool(m.get("read_ts")) if (row[0] == "dm" and mine) else None
         if m.get("deleted"):
-            self.render_text("\U0001F6AB This message was deleted", m["sender"] == self.me, m["ts"])
+            text = "\U0001F6AB This message was deleted"
+            self.cache_item(row, {"kind": "text", "text": text, "mine": mine, "ts": m["ts"], "id": None})
+            self.render_text(text, mine, m["ts"])
             return
         what, who = row
         key = self.key_for(who) if what == "dm" else self.group_key(who)
@@ -451,7 +689,14 @@ class App:
             text = cc.decrypt(key, m["iv"], m["ct"])
         except Exception:
             text = "(!) Could not decrypt this message"
-        self.render_text(text, m["sender"] == self.me, m["ts"], m.get("id"), row)
+        self.cache_item(row, {"kind": "text", "text": text, "mine": mine, "ts": m["ts"],
+                              "id": m.get("id"), "read": read})
+        self.render_text(text, mine, m["ts"], m.get("id"), row, read)
+        if what == "dm" and not mine and m.get("id") is not None and self.ws:
+            try:
+                self.ws.send(json.dumps({"type": "read", "id": m["id"]}))
+            except Exception:
+                pass
 
     def show_dm(self, m):
         self.show_text(("dm", m["receiver"] if m["sender"] == self.me else m["sender"]), m)
@@ -909,6 +1154,8 @@ class App:
                 self.root.after(1500, lambda: self.sub.config(text=self.base_sub))
             elif t == "deleted":
                 self.replace_message_text(m["id"], "\U0001F6AB This message was deleted")
+            elif t == "read":
+                self.mark_read_in_cache(m["id"])
         elif kind == "file_meta":
             _, transfer_id, meta = ev
             row = ("dm", meta["sender"]) if meta["kind"] == "dm" else ("group", int(meta["target"]))
